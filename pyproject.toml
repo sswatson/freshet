@@ -1,0 +1,40 @@
+[project]
+name = "freshet"
+version = "0.1.0"
+description = "Data pipelines in pure Python with incremental compute and data flow visualization"
+readme = "README.md"
+license = { file = "LICENSE" }
+keywords = ["data-pipeline", "caching", "workflow", "dag", "incremental"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+]
+authors = [
+    { name = "Samuel S. Watson", email = "samuel.s.watson@gmail.com" }
+]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+viz = ["anywidget>=0.9.0"]
+
+[project.urls]
+Homepage = "https://github.com/sswatson/freshet"
+Repository = "https://github.com/sswatson/freshet"
+Issues = "https://github.com/sswatson/freshet/issues"
+
+[build-system]
+requires = ["uv_build>=0.10.1,<0.11.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "anywidget>=0.9.0",
+    "marimo[mcp]>=0.19.9",
+    "polars>=1.38.1",
+    "pytest>=9.0.2",
+]
