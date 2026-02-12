@@ -5,12 +5,14 @@ import time
 from collections import deque
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Callable
 
 from freshet.flow import _activate_runtime, _deactivate_runtime
 from freshet.registry import ArtifactInfo, Registry
 from freshet.store import CacheStore
 from freshet.types import Directory, File
+
+ArtifactRef = str | Callable[..., Any]
 
 
 class Freshet:
@@ -19,11 +21,18 @@ class Freshet:
         pipeline: ModuleType | str,
         *,
         cache_dir: Path | str | None = None,
+        targets: ArtifactRef | list[ArtifactRef] | tuple[ArtifactRef, ...] | None = None,
     ) -> None:
         self.pipeline = (
             importlib.import_module(pipeline) if isinstance(pipeline, str) else pipeline
         )
         self.cache_dir = Path(cache_dir) if cache_dir is not None else Path.cwd() / ".freshet"
+        if targets is None:
+            self._targets: tuple[ArtifactRef, ...] | None = None
+        elif isinstance(targets, str) or callable(targets):
+            self._targets = (targets,)
+        else:
+            self._targets = tuple(targets)
         self._store = CacheStore(self.cache_dir)
         self._registry = Registry()
         self._closed = False
@@ -64,28 +73,47 @@ class Freshet:
     def refresh(self) -> None:
         self._ensure_open()
         self._registry.clear()
+
+        candidates: dict[str, ArtifactInfo] = {}
         members = sorted(vars(self.pipeline).items(), key=lambda kv: kv[0])
         for _, obj in members:
             if not callable(obj):
                 continue
             if getattr(obj, "_freshet_source", False):
-                self._register_callable(obj, is_base=True)
+                info = self._artifact_info(obj, is_base=True)
+                candidates[info.name] = info
             elif getattr(obj, "_freshet_flow", False):
-                self._register_callable(obj, is_base=False)
+                info = self._artifact_info(obj, is_base=False)
+                candidates[info.name] = info
 
-    def _register_callable(self, fn: Any, *, is_base: bool) -> None:
+        selected_names: set[str]
+        if self._targets is None:
+            selected_names = set(candidates)
+        else:
+            target_names = [
+                self._resolve_artifact_name(target, candidates)
+                for target in self._targets
+            ]
+            selected_names = self._upstream_closure(target_names, candidates)
+
+        for name in sorted(selected_names):
+            self._registry.register(candidates[name])
+
+    @staticmethod
+    def _artifact_info(fn: Any, *, is_base: bool) -> ArtifactInfo:
         name = getattr(fn, "_freshet_output", fn.__name__)
         inputs = list(getattr(fn, "_freshet_inputs", []))
         wrapped = getattr(fn, "__wrapped__", fn)
-        self._registry.register(
-            ArtifactInfo(
-                name=name,
-                inputs=inputs,
-                fn=wrapped,
-                is_base=is_base,
-                wrapper=fn,
-            )
+        return ArtifactInfo(
+            name=name,
+            inputs=inputs,
+            fn=wrapped,
+            is_base=is_base,
+            wrapper=fn,
         )
+
+    def _register_callable(self, fn: Any, *, is_base: bool) -> None:
+        self._registry.register(self._artifact_info(fn, is_base=is_base))
 
     def artifacts(self) -> dict[str, ArtifactInfo]:
         return self._registry.artifacts()
@@ -95,6 +123,36 @@ class Freshet:
 
     def edges(self) -> list[tuple[str, str]]:
         return self._registry.edges()
+
+    @staticmethod
+    def _resolve_artifact_name(artifact: ArtifactRef, artifacts: dict[str, ArtifactInfo]) -> str:
+        if isinstance(artifact, str):
+            return artifact
+
+        # Best case: exact callable identity match in registry.
+        for name, info in artifacts.items():
+            if artifact is info.wrapper or artifact is info.fn:
+                return name
+
+        wrapped = getattr(artifact, "__wrapped__", None)
+        if callable(wrapped):
+            for name, info in artifacts.items():
+                if wrapped is info.wrapper or wrapped is info.fn:
+                    return name
+
+        candidate = getattr(artifact, "_freshet_output", None)
+        if isinstance(candidate, str) and candidate in artifacts:
+            return candidate
+
+        candidate = getattr(artifact, "__name__", None)
+        if isinstance(candidate, str) and candidate in artifacts:
+            return candidate
+
+        qualname = getattr(artifact, "__qualname__", repr(artifact))
+        raise ValueError(
+            f"Unknown artifact callable {qualname!r}. "
+            f"Registered: {sorted(artifacts)}"
+        )
 
     @staticmethod
     def _upstream_subgraph(target: str, artifacts: dict[str, ArtifactInfo]) -> list[str]:
@@ -142,6 +200,26 @@ class Freshet:
             )
 
         return order
+
+    @staticmethod
+    def _upstream_closure(targets: list[str], artifacts: dict[str, ArtifactInfo]) -> set[str]:
+        needed: set[str] = set()
+        queue: deque[str] = deque(targets)
+        while queue:
+            node = queue.popleft()
+            if node in needed:
+                continue
+            if node not in artifacts:
+                raise ValueError(
+                    f"Unknown artifact {node!r}. "
+                    f"Registered: {sorted(artifacts)}"
+                )
+            needed.add(node)
+            info = artifacts[node]
+            for inp in info.inputs:
+                if inp in artifacts:
+                    queue.append(inp)
+        return needed
 
     @staticmethod
     def _topo_sort_all(artifacts: dict[str, ArtifactInfo]) -> list[str]:
@@ -212,19 +290,20 @@ class Freshet:
 
     def tap(
         self,
-        name: str,
+        name: ArtifactRef,
         *,
         verbose: bool = False,
         full_refresh: bool = False,
     ) -> Any:
         artifacts = self._registry.artifacts()
-        order = self._upstream_subgraph(name, artifacts)
+        target = self._resolve_artifact_name(name, artifacts)
+        order = self._upstream_subgraph(target, artifacts)
         if full_refresh:
             self._ensure_open()
             for artifact_name in order:
                 self._store.invalidate(artifact_name)
         results = self._execute(order, artifacts, verbose)
-        return results[name]
+        return results[target]
 
     def tap_all(self, *, verbose: bool = False) -> dict[str, Any]:
         artifacts = self._registry.artifacts()
@@ -273,9 +352,11 @@ class Freshet:
         type_name = type(value).__name__
         return f"[{type_name}] {name}\n  {r}"
 
-    def peek(self, name: str, *, rows: int = 5, bytes: int = 200) -> str:
-        value = self.tap(name)
-        return self._format_value(name, value, rows, bytes)
+    def peek(self, name: ArtifactRef, *, rows: int = 5, bytes: int = 200) -> str:
+        artifacts = self._registry.artifacts()
+        target = self._resolve_artifact_name(name, artifacts)
+        value = self.tap(target)
+        return self._format_value(target, value, rows, bytes)
 
     def chart(self, *, height: int = 500) -> Any:
         from freshet._widget import DagWidget, _build_graph_data

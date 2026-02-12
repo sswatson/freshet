@@ -158,6 +158,78 @@ def test_tap_all() -> None:
     print("PASS: test_tap_all")
 
 
+def test_targets_include_upstream_closure() -> None:
+    tmp = _temp_dir()
+
+    @flow
+    def base() -> int:
+        return 2
+
+    @flow
+    def enrich(base: int) -> int:
+        return base * 3
+
+    @flow
+    def score(enrich: int) -> int:
+        return enrich + 1
+
+    @flow
+    def side_branch(base: int) -> int:
+        return base - 1
+
+    @flow
+    def unrelated() -> int:
+        return 99
+
+    f = Freshet(
+        _pipeline_module(
+            base=base,
+            enrich=enrich,
+            score=score,
+            side_branch=side_branch,
+            unrelated=unrelated,
+        ),
+        cache_dir=tmp / ".freshet",
+        targets=[score],
+    )
+
+    assert set(f.artifacts()) == {"base", "enrich", "score"}
+    assert f.tap(score) == 7
+    assert set(f.tap_all().keys()) == {"base", "enrich", "score"}
+
+    raised = False
+    try:
+        f.tap("side_branch")
+    except ValueError as exc:
+        raised = True
+        assert "Unknown artifact" in str(exc)
+    assert raised
+    shutil.rmtree(tmp)
+    print("PASS: test_targets_include_upstream_closure")
+
+
+def test_targets_unknown_raises() -> None:
+    tmp = _temp_dir()
+
+    @flow
+    def present() -> int:
+        return 1
+
+    raised = False
+    try:
+        Freshet(
+            _pipeline_module(present=present),
+            cache_dir=tmp / ".freshet",
+            targets=["missing"],
+        )
+    except ValueError as exc:
+        raised = True
+        assert "Unknown artifact" in str(exc)
+    assert raised
+    shutil.rmtree(tmp)
+    print("PASS: test_targets_unknown_raises")
+
+
 def test_tap_full_refresh_invalidates_upstream_subgraph() -> None:
     tmp = _temp_dir()
     calls = {"base": 0, "mid": 0, "target": 0, "other": 0}
@@ -198,6 +270,31 @@ def test_tap_full_refresh_invalidates_upstream_subgraph() -> None:
     assert calls == {"base": 2, "mid": 2, "target": 2, "other": 1}
     shutil.rmtree(tmp)
     print("PASS: test_tap_full_refresh_invalidates_upstream_subgraph")
+
+
+def test_tap_accepts_function_object() -> None:
+    tmp = _temp_dir()
+    call_count = 0
+
+    @flow
+    def base() -> int:
+        nonlocal call_count
+        call_count += 1
+        return 5
+
+    @flow
+    def total(base: int) -> int:
+        return base + 7
+
+    f = Freshet(_pipeline_module(base=base, total=total), cache_dir=tmp / ".freshet")
+
+    assert f.tap(total) == 12
+    assert f.tap(total) == 12
+    assert call_count == 1
+
+    assert f.peek(total).startswith("[int] total")
+    shutil.rmtree(tmp)
+    print("PASS: test_tap_accepts_function_object")
 
 
 def test_cycle_detection() -> None:
@@ -452,7 +549,10 @@ if __name__ == "__main__":
     test_flow_outside_runtime_error()
     test_source_and_dag_execution()
     test_tap_all()
+    test_targets_include_upstream_closure()
+    test_targets_unknown_raises()
     test_tap_full_refresh_invalidates_upstream_subgraph()
+    test_tap_accepts_function_object()
     test_cycle_detection()
     test_file_mode_flow()
     test_directory_mode_flow()

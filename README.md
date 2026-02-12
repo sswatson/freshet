@@ -8,7 +8,7 @@ Decorate your pipeline functions with `@flow` and `@source`, then instantiate `F
 
 ![Freshet pipeline showcase DAG](https://raw.githubusercontent.com/sswatson/freshet/main/docs/assets/pipeline-showcase.png)
 
-Local file in repo: [`docs/assets/pipeline-showcase.png`](docs/assets/pipeline-showcase.png)
+[`docs/assets/pipeline-showcase.png`](docs/assets/pipeline-showcase.png)
 
 ## Installation
 
@@ -21,11 +21,13 @@ pip install freshet
 ```python
 from freshet import Freshet
 from my_project import my_pipeline
+from my_project.my_pipeline import final_output
 
 f = Freshet(my_pipeline)
 
 result = f.tap("final_output")   # computes + caches upstream DAG
 result = f.tap("final_output")   # cache hit
+result = f.tap(final_output)     # equivalent, useful for static analysis/autocomplete
 ```
 
 ## Base data sources
@@ -110,10 +112,14 @@ register_serializer(MySerializer())
 ## Configuration
 
 ```python
+from my_project.my_pipeline import final_output
+
 f = Freshet(my_pipeline, cache_dir="/path/to/cache")
+f = Freshet(my_pipeline, targets=[final_output])  # registers target + upstream closure only
 ```
 
 By default the cache lives at `.freshet/` in the current working directory.
+`targets` accepts function objects or artifact names.
 
 ## Cache management
 

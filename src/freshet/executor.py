@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from freshet.freshet import Freshet
+from freshet.freshet import ArtifactRef, Freshet
 
 
 def tap(
     runtime: Freshet,
-    name: str,
+    name: ArtifactRef,
     *,
     verbose: bool = False,
     full_refresh: bool = False,
@@ -21,6 +21,6 @@ def tap_all(runtime: Freshet, *, verbose: bool = False) -> dict[str, Any]:
     return runtime.tap_all(verbose=verbose)
 
 
-def peek(runtime: Freshet, name: str, *, rows: int = 5, bytes: int = 200) -> str:
+def peek(runtime: Freshet, name: ArtifactRef, *, rows: int = 5, bytes: int = 200) -> str:
     """Compatibility helper for explicit-runtime execution."""
     return runtime.peek(name, rows=rows, bytes=bytes)
