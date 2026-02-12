@@ -2,7 +2,13 @@
 
 A lightweight caching framework for Python data pipelines.
 
-Decorate your pipeline functions with `@flow` and `@source`, then instantiate `Freshet` with your pipeline module. Execution and cache state are scoped to that instance.
+Decorate your pipeline functions with `@flow` and `@source`, then instantiate `Freshet` with the module containing those functions.
+
+## Example DAG
+
+![Freshet pipeline showcase DAG](https://raw.githubusercontent.com/sswatson/freshet/main/docs/assets/pipeline-showcase.png)
+
+Local file in repo: [`docs/assets/pipeline-showcase.png`](docs/assets/pipeline-showcase.png)
 
 ## Installation
 
@@ -114,6 +120,7 @@ By default the cache lives at `.freshet/` in the current working directory.
 ```python
 f.clear_cache("my_function")  # clear one function's cache
 f.clear_cache()               # clear everything
+f.tap("my_function", full_refresh=True)  # clear + recompute target and its upstream subgraph
 ```
 
 ## Visualization

@@ -8,6 +8,9 @@ build:
     uv build
     uvx twine check dist/*
 
+showcase-pipeline:
+    uv run --group dev marimo run examples/pipeline_showcase.py
+
 publish-test: build
     : "${TWINE_PASSWORD_TEST:?Set TWINE_PASSWORD_TEST to a TestPyPI token.}"
     TWINE_USERNAME=__token__ TWINE_PASSWORD="$TWINE_PASSWORD_TEST" \

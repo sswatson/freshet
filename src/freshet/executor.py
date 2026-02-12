@@ -5,9 +5,15 @@ from typing import Any
 from freshet.freshet import Freshet
 
 
-def tap(runtime: Freshet, name: str, *, verbose: bool = False) -> Any:
+def tap(
+    runtime: Freshet,
+    name: str,
+    *,
+    verbose: bool = False,
+    full_refresh: bool = False,
+) -> Any:
     """Compatibility helper for explicit-runtime execution."""
-    return runtime.tap(name, verbose=verbose)
+    return runtime.tap(name, verbose=verbose, full_refresh=full_refresh)
 
 
 def tap_all(runtime: Freshet, *, verbose: bool = False) -> dict[str, Any]:

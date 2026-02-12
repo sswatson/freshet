@@ -1,7 +1,8 @@
-<script>
+<script lang="ts">
   import { Handle, Position } from "@xyflow/svelte";
+  import type { GraphNodeData } from "./types";
 
-  let { data } = $props();
+  let { data }: { data: GraphNodeData } = $props();
 </script>
 
 <div class="flow-node" title={data.docstring ?? ""}>

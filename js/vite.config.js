@@ -10,7 +10,7 @@ export default defineConfig({
   build: {
     outDir: "../src/freshet/_static",
     lib: {
-      entry: "src/index.js",
+      entry: "src/index.ts",
       formats: ["es"],
       fileName: () => "dag.mjs",
     },

@@ -210,9 +210,19 @@ class Freshet:
 
         return results
 
-    def tap(self, name: str, *, verbose: bool = False) -> Any:
+    def tap(
+        self,
+        name: str,
+        *,
+        verbose: bool = False,
+        full_refresh: bool = False,
+    ) -> Any:
         artifacts = self._registry.artifacts()
         order = self._upstream_subgraph(name, artifacts)
+        if full_refresh:
+            self._ensure_open()
+            for artifact_name in order:
+                self._store.invalidate(artifact_name)
         results = self._execute(order, artifacts, verbose)
         return results[name]
 

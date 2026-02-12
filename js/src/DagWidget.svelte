@@ -1,78 +1,53 @@
-<script>
+<script lang="ts">
   import { untrack } from "svelte";
   import {
     SvelteFlow,
     Background,
     Controls,
+    type NodeEventWithPointer,
   } from "@xyflow/svelte";
   import "@xyflow/svelte/dist/style.css";
   import SourceNode from "./SourceNode.svelte";
   import FlowNode from "./FlowNode.svelte";
-  import { layout } from "./layout.js";
+  import { layout } from "./layout";
+  import type {
+    ColorMode,
+    DetailsTab,
+    GraphBindings,
+    GraphEdge,
+    GraphNode,
+    GraphNodeDetails,
+    RawGraphEdge,
+    RawGraphNode,
+  } from "./types";
 
-  let { bindings } = $props();
+  let { bindings }: { bindings: GraphBindings } = $props();
 
-  function detectColorMode() {
-    // Marimo exposes theme via data-md-color-scheme on <body>
-    const scheme = document.body?.getAttribute("data-md-color-scheme");
-    if (scheme === "slate") return "dark";
-    if (scheme) return "light";
-    // Fall back to system preference
-    if (window.matchMedia?.("(prefers-color-scheme: dark)").matches) return "dark";
-    return "light";
-  }
-
-  let colorMode = $state(detectColorMode());
-
-  $effect(() => {
-    if (typeof window === "undefined") return;
-
-    // Watch for Marimo theme changes via attribute mutation
-    const observer = new MutationObserver(() => {
-      colorMode = detectColorMode();
-    });
-    const body = document.body;
-    if (body) {
-      observer.observe(body, {
-        attributes: true,
-        attributeFilter: ["data-md-color-scheme"],
-      });
-    }
-
-    // Also watch system preference changes
-    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
-    const onchange = () => {
-      colorMode = detectColorMode();
-    };
-    mq?.addEventListener("change", onchange);
-
-    return () => {
-      observer.disconnect();
-      mq?.removeEventListener("change", onchange);
-    };
-  });
+  const colorMode: ColorMode = "dark";
 
   const nodeTypes = {
     source: SourceNode,
     flow: FlowNode,
   };
 
-  let chartHeight = $derived(bindings.get("chart_height") ?? 500);
+  let chartHeight = $derived((bindings.get("chart_height") as number | undefined) ?? 500);
 
-  let nodes = $state([]);
-  let edges = $state([]);
-  let selectedNodeId = $state(null);
-  let selectedTab = $state("summary");
-  let detailsWidth = $state(600);
-  let isResizing = $state(false);
-  let layoutEl = $state(null);
+  let nodes = $state<GraphNode[]>([]);
+  let edges = $state<GraphEdge[]>([]);
+  let selectedNodeId = $state<string | null>(null);
+  let selectedTab = $state<DetailsTab>("summary");
+  let detailsWidth = $state<number>(600);
+  let isResizing = $state<boolean>(false);
+  let layoutEl = $state<HTMLDivElement | null>(null);
 
   $effect(() => {
-    const rawNodes = bindings.get("graph_nodes") ?? [];
-    const rawEdges = bindings.get("graph_edges") ?? [];
+    const rawNodes = (bindings.get("graph_nodes") as RawGraphNode[] | undefined) ?? [];
+    const rawEdges = (bindings.get("graph_edges") as RawGraphEdge[] | undefined) ?? [];
     const positioned = layout(rawNodes, rawEdges);
     const existingPositions = new Map(
-      untrack(() => nodes).map((node) => [node.id, node.position]),
+      untrack(() => nodes)
+        .filter((node) => node.position != null)
+        .map((node) => [node.id, node.position] as const),
     );
     nodes = positioned.nodes.map((node) => {
       const previous = existingPositions.get(node.id);
@@ -98,17 +73,17 @@
     return nodes.find((node) => node.id === selectedNodeId) ?? null;
   });
 
-  let selectedDetails = $derived(selectedNode?.data?.details ?? null);
+  let selectedDetails = $derived<GraphNodeDetails | null>(selectedNode?.data?.details ?? null);
 
-  function onNodeClick({ node }) {
+  const onNodeClick: NodeEventWithPointer<MouseEvent | TouchEvent, GraphNode> = ({ node }) => {
     selectedNodeId = node.id;
-  }
+  };
 
-  function onPaneClick() {
+  function onPaneClick(): void {
     selectedNodeId = null;
   }
 
-  function formatBytes(value) {
+  function formatBytes(value: unknown): string {
     if (value == null || Number.isNaN(value)) return "";
     const n = Number(value);
     if (!Number.isFinite(n) || n < 1024) return `${Math.round(n)} B`;
@@ -117,14 +92,14 @@
     return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GB`;
   }
 
-  function escapeHtml(text) {
+  function escapeHtml(text: string): string {
     return String(text)
       .replaceAll("&", "&amp;")
       .replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;");
   }
 
-  function highlightPython(code) {
+  function highlightPython(code: string): string {
     let html = escapeHtml(code);
     html = html.replace(
       /(^\s*(def|class)\s+[A-Za-z_][A-Za-z0-9_]*)/gm,
@@ -141,11 +116,11 @@
     return html;
   }
 
-  function clamp(value, min, max) {
+  function clamp(value: number, min: number, max: number): number {
     return Math.max(min, Math.min(max, value));
   }
 
-  function startResize(event) {
+  function startResize(event: PointerEvent): void {
     if (typeof window === "undefined") return;
     if (window.matchMedia?.("(max-width: 980px)").matches) return;
 
@@ -156,7 +131,7 @@
     const startWidth = detailsWidth;
     isResizing = true;
 
-    const onMove = (moveEvent) => {
+    const onMove = (moveEvent: PointerEvent) => {
       const layoutWidth = layoutEl?.clientWidth ?? window.innerWidth;
       const minWidth = 360;
       const maxWidth = Math.max(440, layoutWidth - 260);

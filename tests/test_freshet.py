@@ -71,6 +71,39 @@ def test_code_change_invalidation() -> None:
     print("PASS: test_code_change_invalidation")
 
 
+def test_helper_change_invalidation() -> None:
+    tmp = _temp_dir()
+    cache_dir = tmp / ".freshet"
+    call_log: list[str] = []
+
+    def helper() -> int:
+        call_log.append("helper_v1")
+        return 10
+
+    @flow
+    def compute() -> int:
+        return helper() + 1
+
+    f1 = Freshet(_pipeline_module(compute=compute), cache_dir=cache_dir)
+    assert f1.tap("compute") == 11
+    assert f1.tap("compute") == 11
+    assert call_log == ["helper_v1"]
+
+    def helper() -> int:  # noqa: F811
+        call_log.append("helper_v2")
+        return 20
+
+    @flow
+    def compute() -> int:  # noqa: F811
+        return helper() + 1
+
+    f2 = Freshet(_pipeline_module(compute=compute), cache_dir=cache_dir)
+    assert f2.tap("compute") == 21
+    assert call_log == ["helper_v1", "helper_v2"]
+    shutil.rmtree(tmp)
+    print("PASS: test_helper_change_invalidation")
+
+
 def test_flow_outside_runtime_error() -> None:
     @flow
     def stand_alone() -> int:
@@ -123,6 +156,48 @@ def test_tap_all() -> None:
     assert result["doubled"] == 20
     shutil.rmtree(tmp)
     print("PASS: test_tap_all")
+
+
+def test_tap_full_refresh_invalidates_upstream_subgraph() -> None:
+    tmp = _temp_dir()
+    calls = {"base": 0, "mid": 0, "target": 0, "other": 0}
+
+    @flow
+    def base() -> int:
+        calls["base"] += 1
+        return 4
+
+    @flow
+    def mid(base: int) -> int:
+        calls["mid"] += 1
+        return base * 2
+
+    @flow
+    def target(mid: int) -> int:
+        calls["target"] += 1
+        return mid + 3
+
+    @flow
+    def other() -> int:
+        calls["other"] += 1
+        return 100
+
+    f = Freshet(_pipeline_module(base=base, mid=mid, target=target, other=other), cache_dir=tmp / ".freshet")
+
+    assert f.tap("target") == 11
+    assert f.tap("target") == 11
+    assert calls == {"base": 1, "mid": 1, "target": 1, "other": 0}
+
+    assert f.tap("other") == 100
+    assert calls["other"] == 1
+
+    assert f.tap("target", full_refresh=True) == 11
+    assert calls == {"base": 2, "mid": 2, "target": 2, "other": 1}
+
+    assert f.tap("target") == 11
+    assert calls == {"base": 2, "mid": 2, "target": 2, "other": 1}
+    shutil.rmtree(tmp)
+    print("PASS: test_tap_full_refresh_invalidates_upstream_subgraph")
 
 
 def test_cycle_detection() -> None:
@@ -373,9 +448,11 @@ def test_chart_pickle_preview_disabled_by_default() -> None:
 if __name__ == "__main__":
     test_basic_caching()
     test_code_change_invalidation()
+    test_helper_change_invalidation()
     test_flow_outside_runtime_error()
     test_source_and_dag_execution()
     test_tap_all()
+    test_tap_full_refresh_invalidates_upstream_subgraph()
     test_cycle_detection()
     test_file_mode_flow()
     test_directory_mode_flow()
