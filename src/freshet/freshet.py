@@ -7,6 +7,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
 
+from freshet.backends import ArtifactBackend
 from freshet.flow import _activate_runtime, _deactivate_runtime
 from freshet.registry import ArtifactInfo, Registry
 from freshet.store import CacheStore
@@ -21,6 +22,7 @@ class Freshet:
         pipeline: ModuleType | str,
         *,
         cache_dir: Path | str | None = None,
+        artifact_backends: list[ArtifactBackend] | tuple[ArtifactBackend, ...] | None = None,
         targets: ArtifactRef | list[ArtifactRef] | tuple[ArtifactRef, ...] | None = None,
     ) -> None:
         self.pipeline = (
@@ -33,7 +35,7 @@ class Freshet:
             self._targets = (targets,)
         else:
             self._targets = tuple(targets)
-        self._store = CacheStore(self.cache_dir)
+        self._store = CacheStore(self.cache_dir, backends=artifact_backends)
         self._registry = Registry()
         self._closed = False
         self._last_elapsed: dict[str, float] = {}
@@ -293,8 +295,11 @@ class Freshet:
         name: ArtifactRef,
         *,
         verbose: bool = False,
+        refresh: bool = False,
         full_refresh: bool = False,
     ) -> Any:
+        if refresh and full_refresh:
+            raise ValueError("refresh and full_refresh cannot both be True.")
         artifacts = self._registry.artifacts()
         target = self._resolve_artifact_name(name, artifacts)
         order = self._upstream_subgraph(target, artifacts)
@@ -302,6 +307,9 @@ class Freshet:
             self._ensure_open()
             for artifact_name in order:
                 self._store.invalidate(artifact_name)
+        elif refresh:
+            self._ensure_open()
+            self._store.invalidate(target)
         results = self._execute(order, artifacts, verbose)
         return results[target]
 

@@ -117,7 +117,6 @@ def flow(fn: F) -> F:
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         from freshet.hashing import compute_args_hash, compute_code_hash
-        from freshet.serializers import get_serializer_registry
 
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
@@ -136,12 +135,7 @@ def flow(fn: F) -> F:
         store = runtime.store
         entry = store.lookup(name, code_hash, args_hash)
         if entry is not None:
-            if entry.serializer_key == "file":
-                return File(entry.artifact_path)
-            if entry.serializer_key == "directory":
-                return Directory(entry.artifact_path)
-            serializer = get_serializer_registry().find_by_key(entry.serializer_key)
-            return serializer.load(entry.artifact_path)
+            return store.load(entry)
 
         # Auto-bridge File inputs to in-memory types
         bridged = _bridge_args(fn, args_dict)

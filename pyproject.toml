@@ -21,6 +21,18 @@ dependencies = []
 
 [project.optional-dependencies]
 viz = ["anywidget>=0.9.0"]
+pandas = [
+    "pandas>=2.2.0",
+    "pyarrow>=14.0.0",
+]
+duckdb = ["duckdb>=1.1.0"]
+databricks = ["databricks-connect>=15.4.0"]
+backends = [
+    "pandas>=2.2.0",
+    "pyarrow>=14.0.0",
+    "duckdb>=1.1.0",
+    "databricks-connect>=15.4.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/sswatson/freshet"
@@ -37,4 +49,9 @@ dev = [
     "marimo[mcp]>=0.19.9",
     "polars>=1.38.1",
     "pytest>=9.0.2",
+]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: marks tests that require external systems/credentials",
 ]

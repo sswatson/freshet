@@ -272,6 +272,59 @@ def test_tap_full_refresh_invalidates_upstream_subgraph() -> None:
     print("PASS: test_tap_full_refresh_invalidates_upstream_subgraph")
 
 
+def test_tap_refresh_invalidates_only_target() -> None:
+    tmp = _temp_dir()
+    calls = {"base": 0, "mid": 0, "target": 0}
+
+    @flow
+    def base() -> int:
+        calls["base"] += 1
+        return 4
+
+    @flow
+    def mid(base: int) -> int:
+        calls["mid"] += 1
+        return base * 2
+
+    @flow
+    def target(mid: int) -> int:
+        calls["target"] += 1
+        return mid + 3
+
+    f = Freshet(_pipeline_module(base=base, mid=mid, target=target), cache_dir=tmp / ".freshet")
+
+    assert f.tap("target") == 11
+    assert f.tap("target") == 11
+    assert calls == {"base": 1, "mid": 1, "target": 1}
+
+    assert f.tap("target", refresh=True) == 11
+    assert calls == {"base": 1, "mid": 1, "target": 2}
+
+    assert f.tap("target") == 11
+    assert calls == {"base": 1, "mid": 1, "target": 2}
+    shutil.rmtree(tmp)
+    print("PASS: test_tap_refresh_invalidates_only_target")
+
+
+def test_tap_refresh_and_full_refresh_conflict() -> None:
+    tmp = _temp_dir()
+
+    @flow
+    def value() -> int:
+        return 1
+
+    f = Freshet(_pipeline_module(value=value), cache_dir=tmp / ".freshet")
+    raised = False
+    try:
+        f.tap("value", refresh=True, full_refresh=True)
+    except ValueError as exc:
+        raised = True
+        assert "cannot both be True" in str(exc)
+    assert raised
+    shutil.rmtree(tmp)
+    print("PASS: test_tap_refresh_and_full_refresh_conflict")
+
+
 def test_tap_accepts_function_object() -> None:
     tmp = _temp_dir()
     call_count = 0
@@ -552,6 +605,8 @@ if __name__ == "__main__":
     test_targets_include_upstream_closure()
     test_targets_unknown_raises()
     test_tap_full_refresh_invalidates_upstream_subgraph()
+    test_tap_refresh_invalidates_only_target()
+    test_tap_refresh_and_full_refresh_conflict()
     test_tap_accepts_function_object()
     test_cycle_detection()
     test_file_mode_flow()

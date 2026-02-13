@@ -202,23 +202,35 @@ def _cached_artifact_details(name: str, store: Any) -> dict[str, Any]:
         "artifact_status": "cached",
         "cache_entry_count": entry_count,
         "cache_created_at": latest.created_at,
+        "backend_key": latest.backend_key,
+        "artifact_ref": latest.artifact_ref,
         "serializer_key": latest.serializer_key,
-        "cache_path": str(path),
     }
+    if path is not None:
+        details["cache_path"] = str(path)
 
-    if latest.serializer_key == "file":
+    if latest.serializer_key == "file" and path is not None:
         details.update(_file_metadata(path))
-    elif latest.serializer_key == "directory":
+    elif latest.serializer_key == "directory" and path is not None:
         details.update(_directory_metadata(path))
-    elif latest.serializer_key == "polars_parquet":
+    elif latest.serializer_key in {"polars_parquet", "pandas_parquet"} and path is not None:
         details.update(_file_metadata(path))
         details["artifact_type"] = "dataframe"
-        details.update(_summarize_polars_parquet(path))
-    elif latest.serializer_key == "pickle":
+        if latest.serializer_key == "polars_parquet":
+            details.update(_summarize_polars_parquet(path))
+    elif latest.serializer_key == "pickle" and path is not None:
         details.update(_file_metadata(path))
         details.update(_summarize_pickle(path))
+    elif latest.serializer_key in {"duckdb_table", "databricks_table"}:
+        details.update(
+            {
+                "artifact_type": "table",
+                "table_ref": latest.artifact_ref,
+            }
+        )
     else:
-        details.update(_file_metadata(path))
+        if path is not None:
+            details.update(_file_metadata(path))
 
     return details
 
@@ -260,11 +272,11 @@ def _preview_text(name: str, store: Any, *, rows: int = 8, bytes_limit: int = 50
         return None
 
     path = latest.artifact_path
-    if not path.exists():
+    if path is None or not path.exists():
         return None
 
     try:
-        if latest.serializer_key == "polars_parquet":
+        if latest.serializer_key in {"polars_parquet", "pandas_parquet"}:
             import polars as pl
 
             df = pl.read_parquet(path)

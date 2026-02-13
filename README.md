@@ -16,6 +16,14 @@ Decorate your pipeline functions with `@flow` and `@source`, then instantiate `F
 pip install freshet
 ```
 
+Optional backend extras:
+
+```bash
+pip install "freshet[pandas]"      # pandas parquet backend
+pip install "freshet[duckdb]"      # DuckDB table backend
+pip install "freshet[databricks]"  # Databricks Connect backend
+```
+
 ## Quick start
 
 ```python
@@ -121,11 +129,45 @@ f = Freshet(my_pipeline, targets=[final_output])  # registers target + upstream 
 By default the cache lives at `.freshet/` in the current working directory.
 `targets` accepts function objects or artifact names.
 
+## Artifact backends
+
+Freshet uses pluggable artifact backends for persistence. Defaults are:
+- `PolarsArtifactBackend` (local parquet for Polars DataFrames)
+- `PandasArtifactBackend` (local parquet for pandas DataFrames, when pandas is installed)
+- `LocalFilesystemBackend` (serializer fallback, including pickle)
+
+You can provide an explicit backend list:
+
+```python
+from freshet import Freshet, DuckDBArtifactBackend
+
+f = Freshet(
+    my_pipeline,
+    artifact_backends=[
+        DuckDBArtifactBackend(database=".freshet/cache.duckdb"),
+    ],
+)
+```
+
+Databricks example:
+
+```python
+from freshet import DatabricksArtifactBackend, Freshet
+
+f = Freshet(
+    my_pipeline,
+    artifact_backends=[
+        DatabricksArtifactBackend(catalog="main", schema="freshet_cache"),
+    ],
+)
+```
+
 ## Cache management
 
 ```python
 f.clear_cache("my_function")  # clear one function's cache
 f.clear_cache()               # clear everything
+f.tap("my_function", refresh=True)       # clear + recompute just this function
 f.tap("my_function", full_refresh=True)  # clear + recompute target and its upstream subgraph
 ```
 
