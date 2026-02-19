@@ -265,14 +265,81 @@ def _source_artifact_details(info: Any) -> dict[str, Any]:
     return details
 
 
+def _preview_from_value(name: str, value: Any, *, rows: int = 8) -> str | None:
+    """Generate a text preview from an in-memory value."""
+    try:
+        import polars as pl
+
+        if isinstance(value, pl.DataFrame):
+            shape = f"{value.height} rows x {value.width} cols"
+            cols = ", ".join(value.columns)
+            head = str(value.head(rows))
+            return f"[DataFrame] {name}\n  shape: {shape}\n  columns: {cols}\n\n{head}"
+    except Exception:
+        pass
+
+    try:
+        import pandas as pd
+
+        if isinstance(value, pd.DataFrame):
+            shape = f"{value.shape[0]} rows x {value.shape[1]} cols"
+            cols = ", ".join(str(c) for c in value.columns)
+            head = str(value.head(rows))
+            return f"[DataFrame] {name}\n  shape: {shape}\n  columns: {cols}\n\n{head}"
+    except Exception:
+        pass
+
+    try:
+        import duckdb
+
+        if isinstance(value, duckdb.DuckDBPyRelation):
+            cols = ", ".join(value.columns)
+            head = str(value.limit(rows))
+            return f"[DuckDB Relation] {name}\n  columns: {cols}\n\n{head}"
+    except Exception:
+        pass
+
+    try:
+        from pyspark.sql import DataFrame as SparkDataFrame
+
+        if isinstance(value, SparkDataFrame):
+            cols = ", ".join(value.columns)
+            head = value.limit(rows).toPandas().to_string(index=False)
+            return f"[Spark DataFrame] {name}\n  columns: {cols}\n\n{head}"
+    except Exception:
+        pass
+
+    r = repr(value)
+    type_name = type(value).__name__
+    return f"[{type_name}] {name}\n\n{_trim_text(r, limit=1000)}"
+
+
 def _preview_text(name: str, store: Any, *, rows: int = 8, bytes_limit: int = 500) -> str | None:
     """Generate a text preview of a cached artifact, similar to Freshet.peek()."""
     latest = store.latest_for_function(name)
     if latest is None:
         return None
 
+    # For non-local backends (e.g. DuckDB, Databricks), load via the store.
     path = latest.artifact_path
-    if path is None or not path.exists():
+    if path is None:
+        if latest.serializer_key in {"duckdb_table", "databricks_table"}:
+            try:
+                from freshet.store import CacheEntry
+
+                entry = CacheEntry(
+                    backend_key=latest.backend_key,
+                    artifact_ref=latest.artifact_ref,
+                    serializer_key=latest.serializer_key,
+                    extra_json=latest.extra_json,
+                )
+                value = store.load(entry)
+                return _preview_from_value(name, value, rows=rows)
+            except Exception as exc:
+                return f"[Error previewing {name}] {type(exc).__name__}: {exc}"
+        return None
+
+    if not path.exists():
         return None
 
     try:
@@ -348,6 +415,67 @@ def _preview_text(name: str, store: Any, *, rows: int = 8, bytes_limit: int = 50
     return None
 
 
+def _source_preview_text(
+    info: Any,
+    *,
+    rows: int = 8,
+    bytes_limit: int = 500,
+) -> str | None:
+    """Generate a preview for a @source node by invoking its wrapper."""
+    wrapper = info.wrapper
+    if wrapper is None:
+        return None
+    try:
+        result = wrapper()
+    except Exception:
+        return None
+
+    name = info.name
+
+    if isinstance(result, File):
+        path = result.path
+        if not path.exists():
+            return f"[File] {name}\n  path: {path}\n  (file does not exist)"
+        size = path.stat().st_size
+        ext = path.suffix.lower()
+
+        if ext == ".parquet":
+            try:
+                import polars as pl
+
+                df = pl.read_parquet(path)
+                shape = f"{df.height} rows x {df.width} cols"
+                cols = ", ".join(df.columns)
+                head = str(df.head(rows))
+                return f"[DataFrame] {name}\n  shape: {shape}\n  columns: {cols}\n\n{head}"
+            except Exception:
+                pass
+
+        header = f"[File] {name}\n  path: {path}\n  size: {size} bytes"
+        if size > 0:
+            raw = path.read_bytes()[:bytes_limit]
+            try:
+                preview = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                preview = repr(raw)
+            header += f"\n\n{preview}"
+            if size > bytes_limit:
+                header += "\n..."
+        return header
+
+    if isinstance(result, Directory):
+        path = result.path
+        entries = sorted(path.iterdir()) if path.exists() and path.is_dir() else []
+        header = f"[Directory] {name}\n  path: {path}\n  entries: {len(entries)}"
+        for entry in entries[:rows]:
+            header += f"\n    {entry.name}"
+        if len(entries) > rows:
+            header += f"\n    ... ({len(entries) - rows} more)"
+        return header
+
+    return None
+
+
 def _node_details(name: str, info: Any, store: Any) -> dict[str, Any]:
     details = {
         "name": name,
@@ -372,6 +500,11 @@ def _node_details(name: str, info: Any, store: Any) -> dict[str, Any]:
     preview = _preview_text(name, store)
     if preview:
         details["preview"] = preview
+    elif info.is_base and "preview" not in details:
+        # Source nodes aren't cached, so generate a preview directly.
+        source_preview = _source_preview_text(info)
+        if source_preview:
+            details["preview"] = source_preview
 
     return details
 
@@ -456,6 +589,7 @@ def _get_widget_class():
         _css = _STATIC / "js.css"
         graph_nodes = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
         graph_edges = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
+        node_statuses = traitlets.Dict(default_value={}).tag(sync=True)
         chart_height = traitlets.Int(500).tag(sync=True)
 
     _DagWidgetClass = _Inner
@@ -465,7 +599,12 @@ def _get_widget_class():
 class DagWidget:
     """Thin wrapper that lazily resolves the real anywidget subclass."""
 
-    def __new__(cls, *, nodes, edges, height=500):
+    def __new__(cls, *, nodes, edges, height=500, node_statuses=None):
         _check_anywidget()
         klass = _get_widget_class()
-        return klass(graph_nodes=nodes, graph_edges=edges, chart_height=height)
+        return klass(
+            graph_nodes=nodes,
+            graph_edges=edges,
+            node_statuses=node_statuses or {},
+            chart_height=height,
+        )

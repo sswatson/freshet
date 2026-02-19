@@ -19,6 +19,7 @@
     GraphNodeDetails,
     RawGraphEdge,
     RawGraphNode,
+    RuntimeNodeStatusMap,
   } from "./types";
 
   let { bindings }: { bindings: GraphBindings } = $props();
@@ -30,7 +31,7 @@
     flow: FlowNode,
   };
 
-  let chartHeight = $derived((bindings.get("chart_height") as number | undefined) ?? 500);
+  let chartHeight = $state<number>(500);
 
   let nodes = $state<GraphNode[]>([]);
   let edges = $state<GraphEdge[]>([]);
@@ -40,9 +41,13 @@
   let isResizing = $state<boolean>(false);
   let layoutEl = $state<HTMLDivElement | null>(null);
 
-  $effect(() => {
+  function syncFromBindings(): void {
+    chartHeight = (bindings.get("chart_height") as number | undefined) ?? 500;
     const rawNodes = (bindings.get("graph_nodes") as RawGraphNode[] | undefined) ?? [];
     const rawEdges = (bindings.get("graph_edges") as RawGraphEdge[] | undefined) ?? [];
+    const runtimeStatuses =
+      (bindings.get("node_statuses") as RuntimeNodeStatusMap | undefined) ?? {};
+
     const positioned = layout(rawNodes, rawEdges);
     const existingPositions = new Map(
       untrack(() => nodes)
@@ -51,10 +56,42 @@
     );
     nodes = positioned.nodes.map((node) => {
       const previous = existingPositions.get(node.id);
-      if (!previous) return node;
-      return { ...node, position: previous };
+      const runtimeStatus = runtimeStatuses[node.id] ?? {};
+      const enriched = {
+        ...node,
+        data: {
+          ...node.data,
+          runtimeStatus: (runtimeStatus.status as string | undefined) ?? undefined,
+          runtimeRunning: Boolean(runtimeStatus.running),
+          runtimeElapsedSeconds:
+            (runtimeStatus.elapsed_seconds as number | undefined) ?? undefined,
+          runtimeError: (runtimeStatus.error as string | undefined) ?? undefined,
+        },
+      };
+      if (!previous) return enriched;
+      return { ...enriched, position: previous };
     });
     edges = positioned.edges;
+  }
+
+  $effect(() => {
+    syncFromBindings();
+
+    const onModelChange = () => {
+      syncFromBindings();
+    };
+
+    bindings.on?.("change:graph_nodes", onModelChange);
+    bindings.on?.("change:graph_edges", onModelChange);
+    bindings.on?.("change:node_statuses", onModelChange);
+    bindings.on?.("change:chart_height", onModelChange);
+
+    return () => {
+      bindings.off?.("change:graph_nodes", onModelChange);
+      bindings.off?.("change:graph_edges", onModelChange);
+      bindings.off?.("change:node_statuses", onModelChange);
+      bindings.off?.("change:chart_height", onModelChange);
+    };
   });
 
   $effect(() => {
@@ -238,6 +275,11 @@
             <dl>
               <dt>Status</dt>
               <dd>{selectedDetails.artifact_status ?? "unknown"}</dd>
+
+              {#if selectedNode.data.runtimeStatus}
+                <dt>Runtime</dt>
+                <dd>{selectedNode.data.runtimeStatus}</dd>
+              {/if}
 
               {#if selectedDetails.return_annotation}
                 <dt>Returns</dt>

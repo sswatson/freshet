@@ -30,6 +30,7 @@ _current_flow_context: ContextVar[_FlowContext | None] = ContextVar(
 @dataclass(frozen=True)
 class _RuntimeContext:
     store: Any
+    emit_event: Callable[[dict[str, Any]], None] | None = None
 
 
 _current_runtime: ContextVar[_RuntimeContext | None] = ContextVar(
@@ -37,8 +38,12 @@ _current_runtime: ContextVar[_RuntimeContext | None] = ContextVar(
 )
 
 
-def _activate_runtime(store: Any) -> Any:
-    return _current_runtime.set(_RuntimeContext(store=store))
+def _activate_runtime(
+    store: Any,
+    *,
+    emit_event: Callable[[dict[str, Any]], None] | None = None,
+) -> Any:
+    return _current_runtime.set(_RuntimeContext(store=store, emit_event=emit_event))
 
 
 def _deactivate_runtime(token: Any) -> None:
@@ -109,7 +114,18 @@ def _bridge_args(fn: Callable[..., Any], bound_args: dict[str, Any]) -> dict[str
     return bridged
 
 
-def flow(fn: F) -> F:
+def flow(fn: F | None = None, *, backend: str | None = None) -> F | Callable[[F], F]:
+    def _wrap(fn: F) -> F:
+        return _make_flow_wrapper(fn, backend=backend)
+
+    if fn is not None:
+        # Called as @flow without arguments.
+        return _make_flow_wrapper(fn, backend=None)
+    # Called as @flow(backend="...").
+    return _wrap  # type: ignore[return-value]
+
+
+def _make_flow_wrapper(fn: F, *, backend: str | None) -> F:
     sig = inspect.signature(fn)
     input_names = list(sig.parameters.keys())
     name = fn.__name__
@@ -133,8 +149,11 @@ def flow(fn: F) -> F:
                 "Run artifacts via a Freshet instance (e.g., runtime.tap('name'))."
             )
         store = runtime.store
+        emit_event = runtime.emit_event
         entry = store.lookup(name, code_hash, args_hash)
         if entry is not None:
+            if emit_event is not None:
+                emit_event({"event": "node_cache_hit", "name": name})
             return store.load(entry)
 
         # Auto-bridge File inputs to in-memory types
@@ -149,6 +168,16 @@ def flow(fn: F) -> F:
         token = _current_flow_context.set(ctx)
         try:
             result = fn(**bridged)
+        except Exception as exc:
+            if emit_event is not None:
+                emit_event(
+                    {
+                        "event": "node_failed",
+                        "name": name,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+            raise
         finally:
             _current_flow_context.reset(token)
 
@@ -173,14 +202,23 @@ def flow(fn: F) -> F:
                 )
             serializer_key = "directory" if isinstance(result, Directory) else "file"
             store.record(name, code_hash, args_hash, rel_path, serializer_key)
+            if emit_event is not None:
+                emit_event({"event": "node_computed", "name": name})
             return result
 
-        # Value mode
-        store.save(name, code_hash, args_hash, result)
-        return result
+        # Value mode — save returns the round-tripped value so that
+        # callers always receive an object backed by stable resources
+        # (e.g. a DuckDB relation from the backend's own connection).
+        stored = store.save(
+            name, code_hash, args_hash, result, backend_key=backend
+        )
+        if emit_event is not None:
+            emit_event({"event": "node_computed", "name": name})
+        return stored
 
     wrapper._freshet_flow = True  # type: ignore[attr-defined]
     wrapper._freshet_output = name  # type: ignore[attr-defined]
     wrapper._freshet_inputs = input_names  # type: ignore[attr-defined]
+    wrapper._freshet_backend = backend  # type: ignore[attr-defined]
 
     return wrapper  # type: ignore[return-value]

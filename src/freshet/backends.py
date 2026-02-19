@@ -264,6 +264,7 @@ class DuckDBArtifactBackend:
         self._table_prefix = _safe_identifier(table_prefix, max_len=24)
         self._accept_pandas = accept_pandas
         self._accept_polars = accept_polars
+        self._read_conn: Any | None = None
 
     def _connect(self) -> Any:
         import duckdb
@@ -271,6 +272,19 @@ class DuckDBArtifactBackend:
         conn = duckdb.connect(self._database)
         conn.execute(f"CREATE SCHEMA IF NOT EXISTS {_quote_ident(self._schema)}")
         return conn
+
+    def _read_connection(self) -> Any:
+        """Return a long-lived connection for read queries.
+
+        Relations returned by ``get()`` hold a reference to the
+        connection that created them.  If that connection is closed or
+        garbage-collected the relation becomes unusable.  Keeping a
+        single persistent read connection ensures relations remain valid
+        for the lifetime of this backend instance.
+        """
+        if self._read_conn is None:
+            self._read_conn = self._connect()
+        return self._read_conn
 
     def _table_name(self, cache_key: CacheKey) -> str:
         fn = _safe_identifier(cache_key.function_name, max_len=24)
@@ -364,15 +378,23 @@ class DuckDBArtifactBackend:
     def get(self, artifact: StoredArtifact) -> Any:
         schema, table = self._parse_ref(artifact.artifact_ref)
         quoted = f"{_quote_ident(schema)}.{_quote_ident(table)}"
-        conn = self._connect()
-        relation = conn.sql(f"SELECT * FROM {quoted}")
 
         value_format = (artifact.extra or {}).get("value_format")
-        if value_format == "pandas":
-            return relation.df()
-        if value_format == "polars":
-            return relation.pl()
-        return relation
+        if value_format in ("pandas", "polars"):
+            # Materializing types don't need a long-lived connection.
+            conn = self._connect()
+            try:
+                relation = conn.sql(f"SELECT * FROM {quoted}")
+                if value_format == "pandas":
+                    return relation.df()
+                return relation.pl()
+            finally:
+                conn.close()
+
+        # Relation mode — use the persistent read connection so the
+        # returned DuckDBPyRelation stays usable.
+        conn = self._read_connection()
+        return conn.sql(f"SELECT * FROM {quoted}")
 
     def delete(self, artifact: StoredArtifact) -> None:
         schema, table = self._parse_ref(artifact.artifact_ref)

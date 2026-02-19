@@ -350,6 +350,69 @@ def test_tap_accepts_function_object() -> None:
     print("PASS: test_tap_accepts_function_object")
 
 
+def test_on_event_reports_cache_hits() -> None:
+    tmp = _temp_dir()
+    events: list[dict[str, object]] = []
+
+    @flow
+    def base() -> int:
+        return 3
+
+    @flow
+    def total(base: int) -> int:
+        return base + 5
+
+    f = Freshet(_pipeline_module(base=base, total=total), cache_dir=tmp / ".freshet")
+    unsubscribe = f.on_event(events.append)
+
+    assert f.tap("total") == 8
+    assert f.tap("total") == 8
+    unsubscribe()
+
+    event_types = [str(event.get("event")) for event in events]
+    assert event_types.count("run_started") == 2
+    assert event_types.count("run_finished") == 2
+    assert event_types.count("node_started") >= 2
+    assert event_types.count("node_computed") >= 2
+    assert event_types.count("node_cache_hit") >= 2
+    shutil.rmtree(tmp)
+    print("PASS: test_on_event_reports_cache_hits")
+
+
+def test_chart_live_status_updates() -> None:
+    tmp = _temp_dir()
+
+    try:
+        import anywidget  # noqa: F401
+    except ModuleNotFoundError:
+        shutil.rmtree(tmp)
+        print("SKIP: test_chart_live_status_updates (anywidget unavailable)")
+        return
+
+    @flow
+    def item() -> int:
+        return 7
+
+    f = Freshet(_pipeline_module(item=item), cache_dir=tmp / ".freshet")
+    widget = f.chart(live=True)
+    assert getattr(widget, "node_statuses", {}) == {}
+
+    assert f.tap("item") == 7
+    first_status = widget.node_statuses.get("item", {}).get("status")
+    assert first_status in {"refreshed", "done"}
+
+    assert f.tap("item") == 7
+    second_status = widget.node_statuses.get("item", {}).get("status")
+    assert second_status in {"cache_hit", "done"}
+
+    unsubscribe = getattr(widget, "_freshet_unsubscribe", None)
+    if callable(unsubscribe):
+        unsubscribe()
+
+    shutil.rmtree(tmp)
+    print("PASS: test_chart_live_status_updates")
+
+
 def test_cycle_detection() -> None:
     tmp = _temp_dir()
 
@@ -608,6 +671,8 @@ if __name__ == "__main__":
     test_tap_refresh_invalidates_only_target()
     test_tap_refresh_and_full_refresh_conflict()
     test_tap_accepts_function_object()
+    test_on_event_reports_cache_hits()
+    test_chart_live_status_updates()
     test_cycle_detection()
     test_file_mode_flow()
     test_directory_mode_flow()

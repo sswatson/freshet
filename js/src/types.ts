@@ -2,6 +2,8 @@ import type { Edge as SvelteFlowEdge, Node as SvelteFlowNode } from "@xyflow/sve
 
 export interface GraphBindings {
   get(key: string): unknown;
+  on?(event: string, callback: () => void): void;
+  off?(event: string, callback: () => void): void;
 }
 
 export interface GraphSchemaColumn {
@@ -40,6 +42,10 @@ export interface GraphNodeData {
   docstring?: string;
   inputs?: string[];
   details?: GraphNodeDetails;
+  runtimeStatus?: string;
+  runtimeRunning?: boolean;
+  runtimeElapsedSeconds?: number;
+  runtimeError?: string;
   [key: string]: unknown;
 }
 
@@ -59,6 +65,17 @@ export interface RawGraphEdge {
 
 export type GraphNode = SvelteFlowNode<GraphNodeData>;
 export type GraphEdge = SvelteFlowEdge;
+
+export interface RuntimeNodeStatus {
+  name?: string;
+  status?: string;
+  running?: boolean;
+  elapsed_seconds?: number;
+  error?: string;
+  [key: string]: unknown;
+}
+
+export type RuntimeNodeStatusMap = Record<string, RuntimeNodeStatus>;
 
 export type ColorMode = "light" | "dark";
 export type DetailsTab = "summary" | "schema" | "preview" | "code";

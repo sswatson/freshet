@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from pathlib import Path
 from typing import NamedTuple
 
@@ -42,8 +43,9 @@ class CacheStore:
         self._cache_dir = cache_dir
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         self._db_path = self._cache_dir / "freshet.db"
-        self._conn = sqlite3.connect(str(self._db_path))
+        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._lock = threading.Lock()
 
         configured = list(backends) if backends is not None else []
         if not configured:
@@ -163,29 +165,30 @@ class CacheStore:
         return backend.exists(artifact)
 
     def lookup(self, function_name: str, code_hash: str, args_hash: str) -> CacheEntry | None:
-        row = self._conn.execute(
-            "SELECT backend_key, artifact_ref, serializer_key, created_at, extra_json "
-            "FROM cache_entries WHERE function_name = ? AND code_hash = ? AND args_hash = ?",
-            (function_name, code_hash, args_hash),
-        ).fetchone()
-        if row is None:
-            return None
-
-        artifact = self._as_stored_artifact(row)
-        if not self._backend_exists(artifact):
-            self._conn.execute(
-                "DELETE FROM cache_entries WHERE function_name = ? AND code_hash = ? AND args_hash = ?",
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT backend_key, artifact_ref, serializer_key, created_at, extra_json "
+                "FROM cache_entries WHERE function_name = ? AND code_hash = ? AND args_hash = ?",
                 (function_name, code_hash, args_hash),
-            )
-            self._conn.commit()
-            return None
+            ).fetchone()
+            if row is None:
+                return None
 
-        return CacheEntry(
-            backend_key=artifact.backend_key,
-            artifact_ref=artifact.artifact_ref,
-            serializer_key=artifact.serializer_key,
-            extra_json=row[4],
-        )
+            artifact = self._as_stored_artifact(row)
+            if not self._backend_exists(artifact):
+                self._conn.execute(
+                    "DELETE FROM cache_entries WHERE function_name = ? AND code_hash = ? AND args_hash = ?",
+                    (function_name, code_hash, args_hash),
+                )
+                self._conn.commit()
+                return None
+
+            return CacheEntry(
+                backend_key=artifact.backend_key,
+                artifact_ref=artifact.artifact_ref,
+                serializer_key=artifact.serializer_key,
+                extra_json=row[4],
+            )
 
     def load(self, entry: CacheEntry) -> object:
         backend = self._backend_registry.get(entry.backend_key)
@@ -199,6 +202,10 @@ class CacheStore:
         return backend.get(artifact)
 
     def latest_for_function(self, function_name: str) -> CacheEntryInfo | None:
+        with self._lock:
+            return self._latest_for_function_locked(function_name)
+
+    def _latest_for_function_locked(self, function_name: str) -> CacheEntryInfo | None:
         row = self._conn.execute(
             "SELECT backend_key, artifact_ref, serializer_key, created_at, extra_json "
             "FROM cache_entries WHERE function_name = ? "
@@ -215,7 +222,7 @@ class CacheStore:
                 (function_name, artifact.artifact_ref),
             )
             self._conn.commit()
-            return self.latest_for_function(function_name)
+            return self._latest_for_function_locked(function_name)
 
         return CacheEntryInfo(
             backend_key=artifact.backend_key,
@@ -238,15 +245,36 @@ class CacheStore:
             return 0
         return int(row[0])
 
-    def save(self, function_name: str, code_hash: str, args_hash: str, value: object) -> None:
+    def save(
+        self,
+        function_name: str,
+        code_hash: str,
+        args_hash: str,
+        value: object,
+        *,
+        backend_key: str | None = None,
+    ) -> object:
+        """Persist *value* and return the round-tripped object.
+
+        If *backend_key* is given, the named backend is used directly
+        (skipping the automatic type-based resolution).  The returned
+        object comes from ``backend.get()`` so it is backed by the
+        backend's own resources (e.g. a DuckDB connection managed by
+        the backend rather than one that may have been closed).
+        """
         cache_key = CacheKey(
             function_name=function_name,
             code_hash=code_hash,
             args_hash=args_hash,
         )
-        backend = self._backend_registry.resolve_for_value(value)
+        if backend_key is not None:
+            backend = self._backend_registry.get(backend_key)
+        else:
+            backend = self._backend_registry.resolve_for_value(value)
         artifact = backend.put(cache_key, value)
-        self._write_row(function_name, code_hash, args_hash, artifact)
+        with self._lock:
+            self._write_row(function_name, code_hash, args_hash, artifact)
+        return backend.get(artifact)
 
     def _write_row(
         self,
@@ -300,7 +328,8 @@ class CacheStore:
             serializer_key=serializer_key,
             created_at=utcnow_iso(),
         )
-        self._write_row(function_name, code_hash, args_hash, artifact)
+        with self._lock:
+            self._write_row(function_name, code_hash, args_hash, artifact)
 
     def _delete_rows(self, rows: list[tuple[str, str, str, str | None]]) -> None:
         for backend_key, artifact_ref, serializer_key, extra_json in rows:
@@ -318,25 +347,27 @@ class CacheStore:
                 pass
 
     def invalidate(self, function_name: str) -> None:
-        rows = self._conn.execute(
-            "SELECT backend_key, artifact_ref, serializer_key, extra_json "
-            "FROM cache_entries WHERE function_name = ?",
-            (function_name,),
-        ).fetchall()
-        self._delete_rows(rows)
-        self._conn.execute(
-            "DELETE FROM cache_entries WHERE function_name = ?",
-            (function_name,),
-        )
-        self._conn.commit()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT backend_key, artifact_ref, serializer_key, extra_json "
+                "FROM cache_entries WHERE function_name = ?",
+                (function_name,),
+            ).fetchall()
+            self._delete_rows(rows)
+            self._conn.execute(
+                "DELETE FROM cache_entries WHERE function_name = ?",
+                (function_name,),
+            )
+            self._conn.commit()
 
     def clear(self) -> None:
-        rows = self._conn.execute(
-            "SELECT backend_key, artifact_ref, serializer_key, extra_json FROM cache_entries"
-        ).fetchall()
-        self._delete_rows(rows)
-        self._conn.execute("DELETE FROM cache_entries")
-        self._conn.commit()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT backend_key, artifact_ref, serializer_key, extra_json FROM cache_entries"
+            ).fetchall()
+            self._delete_rows(rows)
+            self._conn.execute("DELETE FROM cache_entries")
+            self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()

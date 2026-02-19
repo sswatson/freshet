@@ -174,7 +174,9 @@ f.tap("my_function", full_refresh=True)  # clear + recompute target and its upst
 ## Visualization
 
 ```python
-widget = f.chart()  # anywidget-compatible DAG visualization
+widget = f.chart()             # anywidget-compatible DAG visualization
+widget = f.chart(live=True)    # default: live node runtime status updates
+widget = f.chart(live=False)   # static snapshot
 ```
 
 ## Security

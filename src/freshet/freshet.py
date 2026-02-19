@@ -3,7 +3,10 @@ from __future__ import annotations
 import importlib
 import time
 from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from pathlib import Path
+from threading import Lock
 from types import ModuleType
 from typing import Any, Callable
 
@@ -39,6 +42,7 @@ class Freshet:
         self._registry = Registry()
         self._closed = False
         self._last_elapsed: dict[str, float] = {}
+        self._event_listeners: list[Callable[[dict[str, Any]], None]] = []
         self.refresh()
 
     @property
@@ -71,6 +75,28 @@ class Freshet:
     def _ensure_open(self) -> None:
         if self._closed:
             raise RuntimeError("This Freshet instance is closed.")
+
+    def on_event(
+        self,
+        listener: Callable[[dict[str, Any]], None],
+    ) -> Callable[[], None]:
+        self._event_listeners.append(listener)
+
+        def unsubscribe() -> None:
+            try:
+                self._event_listeners.remove(listener)
+            except ValueError:
+                pass
+
+        return unsubscribe
+
+    def _emit_event(self, payload: dict[str, Any]) -> None:
+        for listener in list(self._event_listeners):
+            try:
+                listener(payload)
+            except Exception:
+                # Listener failures should not break pipeline execution.
+                pass
 
     def refresh(self) -> None:
         self._ensure_open()
@@ -261,7 +287,7 @@ class Freshet:
         total = len(order)
         results: dict[str, Any] = {}
 
-        token = _activate_runtime(self._store)
+        token = _activate_runtime(self._store, emit_event=self._emit_event)
         try:
             for i, artifact_name in enumerate(order, 1):
                 info = artifacts[artifact_name]
@@ -270,21 +296,170 @@ class Freshet:
                 if verbose:
                     print(f"[{i}/{total}] {artifact_name} ...", end="", flush=True)
 
-                t0 = time.perf_counter()
-                if info.is_base or not info.inputs:
-                    results[artifact_name] = callable_fn()
-                else:
-                    kwargs = {
-                        inp: results[inp]
-                        for inp in info.inputs
-                        if inp in results
+                self._emit_event(
+                    {
+                        "event": "node_started",
+                        "name": artifact_name,
+                        "step": i,
+                        "total": total,
                     }
-                    results[artifact_name] = callable_fn(**kwargs)
+                )
+                t0 = time.perf_counter()
+                try:
+                    if info.is_base or not info.inputs:
+                        results[artifact_name] = callable_fn()
+                    else:
+                        kwargs = {
+                            inp: results[inp]
+                            for inp in info.inputs
+                            if inp in results
+                        }
+                        results[artifact_name] = callable_fn(**kwargs)
+                except Exception as exc:
+                    self._emit_event(
+                        {
+                            "event": "node_failed",
+                            "name": artifact_name,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+                    raise
                 elapsed = time.perf_counter() - t0
                 self._last_elapsed[artifact_name] = elapsed
+                self._emit_event(
+                    {
+                        "event": "node_finished",
+                        "name": artifact_name,
+                        "elapsed_seconds": elapsed,
+                    }
+                )
 
                 if verbose:
                     print(f" done ({elapsed:.1f}s)", flush=True)
+        finally:
+            _deactivate_runtime(token)
+
+        return results
+
+    def _execute_parallel(
+        self,
+        order: list[str],
+        artifacts: dict[str, ArtifactInfo],
+        verbose: bool,
+        max_workers: int | None,
+    ) -> dict[str, Any]:
+        self._ensure_open()
+        total = len(order)
+        results: dict[str, Any] = {}
+        results_lock = Lock()
+
+        # Build adjacency for the frontier scheduler.
+        dependents: dict[str, list[str]] = {n: [] for n in order}
+        remaining_deps: dict[str, int] = {n: 0 for n in order}
+        order_set = set(order)
+        for n in order:
+            for inp in artifacts[n].inputs:
+                if inp in order_set:
+                    dependents[inp].append(n)
+                    remaining_deps[n] += 1
+
+        step_counter = 0
+
+        token = _activate_runtime(self._store, emit_event=self._emit_event)
+
+        def _make_task(
+            artifact_name: str,
+        ) -> Callable[[], tuple[str, Any, float]]:
+            info = artifacts[artifact_name]
+            callable_fn = info.wrapper if info.wrapper is not None else info.fn
+            # Each worker gets its own context copy so multiple threads
+            # can run concurrently without "context already entered" errors.
+            ctx = copy_context()
+
+            def _run_in_context() -> tuple[str, Any, float]:
+                t0 = time.perf_counter()
+                try:
+                    if info.is_base or not info.inputs:
+                        value = callable_fn()
+                    else:
+                        with results_lock:
+                            kwargs = {
+                                inp: results[inp]
+                                for inp in info.inputs
+                                if inp in results
+                            }
+                        value = callable_fn(**kwargs)
+                except Exception as node_exc:
+                    # node_failed is emitted here so the widget sees it
+                    # even if the main loop hasn't polled yet.
+                    self._emit_event(
+                        {
+                            "event": "node_failed",
+                            "name": artifact_name,
+                            "error": f"{type(node_exc).__name__}: {node_exc}",
+                        }
+                    )
+                    raise
+                elapsed = time.perf_counter() - t0
+                return artifact_name, value, elapsed
+
+            def _task() -> tuple[str, Any, float]:
+                return ctx.run(_run_in_context)
+
+            return _task
+
+        try:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                in_flight: dict[Future[tuple[str, Any, float]], str] = {}
+
+                def _submit(name: str) -> None:
+                    nonlocal step_counter
+                    step_counter += 1
+                    self._emit_event(
+                        {
+                            "event": "node_started",
+                            "name": name,
+                            "step": step_counter,
+                            "total": total,
+                        }
+                    )
+                    fut = pool.submit(_make_task(name))
+                    in_flight[fut] = name
+
+                # Seed with initially-ready nodes.
+                for n in order:
+                    if remaining_deps[n] == 0:
+                        _submit(n)
+
+                while in_flight:
+                    done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        artifact_name = in_flight.pop(fut)
+                        exc = fut.exception()
+                        if exc is not None:
+                            for remaining in in_flight:
+                                remaining.cancel()
+                            raise exc
+                        _, value, elapsed = fut.result()
+                        self._last_elapsed[artifact_name] = elapsed
+                        self._emit_event(
+                            {
+                                "event": "node_finished",
+                                "name": artifact_name,
+                                "elapsed_seconds": elapsed,
+                            }
+                        )
+                        if verbose:
+                            print(
+                                f"  {artifact_name} done ({elapsed:.1f}s)",
+                                flush=True,
+                            )
+                        with results_lock:
+                            results[artifact_name] = value
+                        for dep in dependents[artifact_name]:
+                            remaining_deps[dep] -= 1
+                            if remaining_deps[dep] == 0:
+                                _submit(dep)
         finally:
             _deactivate_runtime(token)
 
@@ -297,28 +472,111 @@ class Freshet:
         verbose: bool = False,
         refresh: bool = False,
         full_refresh: bool = False,
+        parallel: bool = True,
+        max_workers: int | None = None,
     ) -> Any:
         if refresh and full_refresh:
             raise ValueError("refresh and full_refresh cannot both be True.")
         artifacts = self._registry.artifacts()
         target = self._resolve_artifact_name(name, artifacts)
         order = self._upstream_subgraph(target, artifacts)
+        self._emit_event(
+            {
+                "event": "run_started",
+                "target": target,
+                "mode": (
+                    "full_refresh"
+                    if full_refresh
+                    else "refresh"
+                    if refresh
+                    else "normal"
+                ),
+            }
+        )
         if full_refresh:
             self._ensure_open()
             for artifact_name in order:
                 self._store.invalidate(artifact_name)
+                self._emit_event(
+                    {
+                        "event": "node_invalidated",
+                        "name": artifact_name,
+                        "reason": "full_refresh",
+                    }
+                )
         elif refresh:
             self._ensure_open()
             self._store.invalidate(target)
-        results = self._execute(order, artifacts, verbose)
+            self._emit_event(
+                {
+                    "event": "node_invalidated",
+                    "name": target,
+                    "reason": "refresh",
+                }
+            )
+        try:
+            if parallel:
+                results = self._execute_parallel(order, artifacts, verbose, max_workers)
+            else:
+                results = self._execute(order, artifacts, verbose)
+        except Exception as exc:
+            self._emit_event(
+                {
+                    "event": "run_failed",
+                    "target": target,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            raise
+        self._emit_event({"event": "run_finished", "target": target})
         return results[target]
 
-    def tap_all(self, *, verbose: bool = False) -> dict[str, Any]:
+    def tap_all(
+        self,
+        *,
+        verbose: bool = False,
+        refresh: bool = False,
+        parallel: bool = True,
+        max_workers: int | None = None,
+    ) -> dict[str, Any]:
         artifacts = self._registry.artifacts()
         if not artifacts:
             return {}
         order = self._topo_sort_all(artifacts)
-        return self._execute(order, artifacts, verbose)
+        if refresh:
+            self._ensure_open()
+            for artifact_name in order:
+                self._store.invalidate(artifact_name)
+                self._emit_event(
+                    {
+                        "event": "node_invalidated",
+                        "name": artifact_name,
+                        "reason": "full_refresh",
+                    }
+                )
+        self._emit_event(
+            {
+                "event": "run_started",
+                "target": "__all__",
+                "mode": "full_refresh" if refresh else "all",
+            }
+        )
+        try:
+            if parallel:
+                result = self._execute_parallel(order, artifacts, verbose, max_workers)
+            else:
+                result = self._execute(order, artifacts, verbose)
+        except Exception as exc:
+            self._emit_event(
+                {
+                    "event": "run_failed",
+                    "target": "__all__",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            raise
+        self._emit_event({"event": "run_finished", "target": "__all__"})
+        return result
 
     @staticmethod
     def _format_value(name: str, value: Any, rows: int, bytes_limit: int) -> str:
@@ -366,17 +624,89 @@ class Freshet:
         value = self.tap(target)
         return self._format_value(target, value, rows, bytes)
 
-    def chart(self, *, height: int = 500) -> Any:
+    def chart(self, *, height: int = 500, live: bool = True) -> Any:
+        import weakref
+
         from freshet._widget import DagWidget, _build_graph_data
 
         nodes, edges = _build_graph_data(
             self._registry, self._store, elapsed=self._last_elapsed,
         )
-        return DagWidget(nodes=nodes, edges=edges, height=height)
+        widget = DagWidget(nodes=nodes, edges=edges, height=height, node_statuses={})
+
+        if not live:
+            return widget
+
+        statuses: dict[str, dict[str, Any]] = {}
+        widget_ref = weakref.ref(widget)
+
+        def listener(payload: dict[str, Any]) -> None:
+            event = payload.get("event")
+            name = payload.get("name")
+
+            if event == "run_started":
+                for node_name, status in statuses.items():
+                    status.setdefault("name", node_name)
+                    status["running"] = False
+
+            if isinstance(name, str):
+                current = dict(statuses.get(name, {}))
+                current["name"] = name
+                if event == "node_started":
+                    current["status"] = "running"
+                    current["running"] = True
+                elif event == "node_cache_hit":
+                    current["status"] = "cache_hit"
+                    current["running"] = False
+                elif event == "node_computed":
+                    current["status"] = "refreshed"
+                    current["running"] = False
+                elif event == "node_invalidated":
+                    current["status"] = "invalidated"
+                    current["running"] = False
+                elif event == "node_failed":
+                    current["status"] = "error"
+                    current["running"] = False
+                    if "error" in payload:
+                        current["error"] = payload["error"]
+                elif event == "node_finished":
+                    if current.get("status") in {None, "running"}:
+                        current["status"] = "done"
+                    current["running"] = False
+                    if "elapsed_seconds" in payload:
+                        current["elapsed_seconds"] = payload["elapsed_seconds"]
+                statuses[name] = current
+
+            live_widget = widget_ref()
+            if live_widget is None:
+                unsubscribe()
+                return
+            live_widget.node_statuses = dict(statuses)
+
+        unsubscribe = self.on_event(listener)
+        setattr(widget, "_freshet_unsubscribe", unsubscribe)
+        setattr(widget, "_freshet_listener", listener)
+        weakref.finalize(widget, unsubscribe)
+        return widget
 
     def clear_cache(self, function_name: str | None = None) -> None:
         self._ensure_open()
         if function_name is not None:
             self._store.invalidate(function_name)
+            self._emit_event(
+                {
+                    "event": "node_invalidated",
+                    "name": function_name,
+                    "reason": "clear_cache",
+                }
+            )
         else:
+            for artifact_name in self._registry.artifacts():
+                self._emit_event(
+                    {
+                        "event": "node_invalidated",
+                        "name": artifact_name,
+                        "reason": "clear_cache_all",
+                    }
+                )
             self._store.clear()

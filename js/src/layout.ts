@@ -57,7 +57,7 @@ export function layout(
 
   const edges: GraphEdge[] = rawEdges.map((edge) => ({
     ...edge,
-    type: "smoothstep",
+    type: "default",
     animated: false,
     markerEnd: { type: "arrowclosed" },
   }));
